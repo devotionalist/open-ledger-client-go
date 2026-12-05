@@ -2,6 +2,10 @@
 //
 // Used with local k8s fault injection (kill one bookie while Qa>=2 still holds).
 // Metadata stays in-process (MemoryMetaStore); only the bookie data plane is remote.
+//
+// Modes:
+//   - sync (default): LedgerWriter — one Append waits for Qa before the next id.
+//   - pipeline: PipelineWriter — up to --inflight adds in flight to fill journal group commit.
 package main
 
 import (
@@ -29,6 +33,9 @@ func main() {
 	qa := flag.Uint("qa", 2, "ack quorum")
 	retry := flag.Duration("retry", 200*time.Millisecond, "backoff after NotEnoughBookies / transient errors")
 	ledgerID := flag.Uint64("ledger", 0, "ledger id (0 = unix nanos)")
+	pipeline := flag.Bool("pipeline", false, "use PipelineWriter with concurrent in-flight adds")
+	inflight := flag.Int("inflight", 8, "max in-flight adds when --pipeline (must be >= 1)")
+	verifyRead := flag.Bool("verify-read", true, "read-verify each confirmed entry from quorum")
 	flag.Parse()
 
 	addrs := splitCSV(*addrsFlag)
@@ -41,6 +48,9 @@ func main() {
 	}
 	if int(*e) != len(ids) {
 		log.Fatalf("--e=%d must equal number of bookies (%d)", *e, len(ids))
+	}
+	if *pipeline && *inflight < 1 {
+		log.Fatal("--inflight must be >= 1")
 	}
 	quorum := ledgerclient.Quorum{E: uint32(*e), Qw: uint32(*qw), Qa: uint32(*qa)}
 	if err := quorum.Validate(); err != nil {
@@ -78,18 +88,21 @@ func main() {
 		id = uint64(time.Now().UnixNano())
 	}
 	metas := ledgerclient.NewMemoryMetaStore()
-	writer, err := ledgerclient.Create(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
-	if err != nil {
-		log.Fatalf("create ledger %d: %v", id, err)
-	}
-	log.Printf("ledger=%d ensemble=%v quorum=E%d/Qw%d/Qa%d duration=%s",
-		id, ids, quorum.E, quorum.Qw, quorum.Qa, *duration)
-
-	var writesOK, writesErr, readsOK, readsErr atomic.Uint64
 	payload := make([]byte, *payloadSize)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
+
+	var writesOK, writesErr, readsOK, readsErr atomic.Uint64
+	var lacFn func() int64
+	var closeFn func() (int64, error)
+
+	mode := "sync"
+	if *pipeline {
+		mode = "pipeline"
+	}
+	log.Printf("ledger=%d ensemble=%v quorum=E%d/Qw%d/Qa%d mode=%s inflight=%d verify_read=%v duration=%s",
+		id, ids, quorum.E, quorum.Qw, quorum.Qa, mode, *inflight, *verifyRead, *duration)
 
 	stopReport := make(chan struct{})
 	go func() {
@@ -101,34 +114,83 @@ func main() {
 				return
 			case <-t.C:
 				log.Printf("stats writes_ok=%d writes_err=%d reads_ok=%d reads_err=%d lac=%d",
-					writesOK.Load(), writesErr.Load(), readsOK.Load(), readsErr.Load(), writer.LAC())
+					writesOK.Load(), writesErr.Load(), readsOK.Load(), readsErr.Load(), lacFn())
 			}
 		}
 	}()
 
-	deadline := time.Now().Add(*duration)
+	started := time.Now()
+	if *pipeline {
+		w, err := ledgerclient.CreatePipeline(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
+		if err != nil {
+			log.Fatalf("create pipeline ledger %d: %v", id, err)
+		}
+		lacFn = w.LAC
+		closeFn = w.Close
+		runPipeline(ctx, w, bookies, metas, id, payload, *inflight, *verifyRead, *retry, *duration, &writesOK, &writesErr, &readsOK, &readsErr)
+	} else {
+		w, err := ledgerclient.Create(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
+		if err != nil {
+			log.Fatalf("create ledger %d: %v", id, err)
+		}
+		lacFn = w.LAC
+		closeFn = w.Close
+		runSync(ctx, w, payload, *verifyRead, *retry, *duration, &writesOK, &writesErr, &readsOK, &readsErr)
+	}
+	close(stopReport)
+
+	elapsed := time.Since(started).Seconds()
+	if elapsed <= 0 {
+		elapsed = 1
+	}
+	last, closeErr := closeFn()
+	log.Printf("done writes_ok=%d writes_err=%d reads_ok=%d reads_err=%d lac=%d close_last=%d close_err=%v write_qps=%.1f",
+		writesOK.Load(), writesErr.Load(), readsOK.Load(), readsErr.Load(), lacFn(), last, closeErr,
+		float64(writesOK.Load())/elapsed)
+
+	if writesOK.Load() == 0 {
+		os.Exit(2)
+	}
+	if *verifyRead && readsOK.Load() == 0 {
+		os.Exit(3)
+	}
+	if closeErr != nil {
+		os.Exit(4)
+	}
+}
+
+func runSync(
+	ctx context.Context,
+	w *ledgerclient.Writer,
+	payload []byte,
+	verifyRead bool,
+	retry time.Duration,
+	duration time.Duration,
+	writesOK, writesErr, readsOK, readsErr *atomic.Uint64,
+) {
+	deadline := time.Now().Add(duration)
 	for ctx.Err() == nil {
-		if *duration > 0 && time.Now().After(deadline) {
+		if duration > 0 && time.Now().After(deadline) {
 			break
 		}
-		entryID, err := writer.Append(payload)
+		entryID, err := w.Append(payload)
 		if err != nil {
 			writesErr.Add(1)
 			if ledgerclient.KindOf(err) == ledgerclient.KindFenced {
 				log.Printf("fenced at entry attempt: %v", err)
-				break
+				return
 			}
-			// Transient: bookie down mid-fault; wait and retry same next id.
-			time.Sleep(*retry)
+			time.Sleep(retry)
 			continue
 		}
 		writesOK.Add(1)
-
-		// Verify the just-confirmed entry is readable from quorum.
-		entry, err := writer.Read(entryID)
+		if !verifyRead {
+			continue
+		}
+		entry, err := w.Read(entryID)
 		if err != nil {
 			readsErr.Add(1)
-			time.Sleep(*retry)
+			time.Sleep(retry)
 			continue
 		}
 		if len(entry.Payload) != len(payload) {
@@ -138,21 +200,104 @@ func main() {
 		}
 		readsOK.Add(1)
 	}
-	close(stopReport)
+}
 
-	last, closeErr := writer.Close()
-	log.Printf("done writes_ok=%d writes_err=%d reads_ok=%d reads_err=%d lac=%d close_last=%d close_err=%v",
-		writesOK.Load(), writesErr.Load(), readsOK.Load(), readsErr.Load(), writer.LAC(), last, closeErr)
+func runPipeline(
+	ctx context.Context,
+	w *ledgerclient.PipelineWriter,
+	bookies map[ledgerclient.BookieID]ledgerclient.Bookie,
+	metas ledgerclient.LedgerMetaStore,
+	ledgerID uint64,
+	payload []byte,
+	inflight int,
+	verifyRead bool,
+	retry time.Duration,
+	duration time.Duration,
+	writesOK, writesErr, readsOK, readsErr *atomic.Uint64,
+) {
+	deadline := time.Now().Add(duration)
+	pending := make([]uint64, 0, inflight)
 
-	if writesOK.Load() == 0 {
-		os.Exit(2)
+	confirmOne := func() bool {
+		if len(pending) == 0 {
+			return true
+		}
+		entryID := pending[0]
+		_, err := w.Confirm(entryID)
+		pending = pending[1:]
+		if err != nil {
+			writesErr.Add(1)
+			if ledgerclient.KindOf(err) == ledgerclient.KindFenced {
+				log.Printf("fenced at confirm entry=%d: %v", entryID, err)
+				return false
+			}
+			// Drop failed id; next Submit continues from writer.next (id already consumed).
+			time.Sleep(retry)
+			return true
+		}
+		writesOK.Add(1)
+		if !verifyRead {
+			return true
+		}
+		meta, err := metas.Get(ledgerID)
+		if err != nil {
+			readsErr.Add(1)
+			return true
+		}
+		entry, err := ledgerclient.ReadEntry(bookies, meta, entryID)
+		if err != nil {
+			readsErr.Add(1)
+			time.Sleep(retry)
+			return true
+		}
+		if len(entry.Payload) != len(payload) {
+			readsErr.Add(1)
+			log.Printf("payload length mismatch entry=%d", entryID)
+			return true
+		}
+		readsOK.Add(1)
+		return true
 	}
-	// Allow some transient errors during faults; fail if reads never succeeded after writes.
-	if readsOK.Load() == 0 {
-		os.Exit(3)
+
+	for ctx.Err() == nil {
+		if duration > 0 && time.Now().After(deadline) {
+			break
+		}
+		for len(pending) < inflight && ctx.Err() == nil {
+			if duration > 0 && time.Now().After(deadline) {
+				break
+			}
+			entryID, err := w.Submit(payload)
+			if err != nil {
+				writesErr.Add(1)
+				if ledgerclient.KindOf(err) == ledgerclient.KindFenced {
+					log.Printf("fenced at submit: %v", err)
+					goto drain
+				}
+				time.Sleep(retry)
+				break
+			}
+			pending = append(pending, entryID)
+		}
+		if len(pending) == 0 {
+			time.Sleep(retry)
+			continue
+		}
+		if !confirmOne() {
+			goto drain
+		}
 	}
-	if closeErr != nil {
-		os.Exit(4)
+
+drain:
+	for len(pending) > 0 {
+		if !confirmOne() {
+			// abandon remainder so Close can succeed
+			for _, id := range pending {
+				_ = w.Abandon(id)
+			}
+			pending = nil
+			break
+		}
 	}
 }
 
