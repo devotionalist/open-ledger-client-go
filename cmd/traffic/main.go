@@ -3,12 +3,12 @@
 // Used with local k8s fault injection (kill one bookie while Qa>=2 still holds).
 // Metadata stays in-process (MemoryMetaStore); only the bookie data plane is remote.
 //
-// Modes:
-//   - sync (default): LedgerWriter — one Append waits for Qa before the next id.
-//   - pipeline: PipelineWriter — up to --inflight adds in flight to fill journal group commit.
+// Modes (--bench):
+//   - write (default): sync or pipeline appends for --duration
+//   - read: seed --seed entries, then concurrent ReadEntry for --duration
 //
-// --verify-read runs on a background worker pool so Confirm/Append stay off the
-// read RTT critical path; the process waits for outstanding verifies before exit.
+// Write path: --pipeline fills journal group commit; --verify-read uses a
+// background worker pool so Confirm/Append stay off the read RTT critical path.
 package main
 
 import (
@@ -29,7 +29,7 @@ import (
 func main() {
 	addrsFlag := flag.String("addrs", "", "comma-separated bookie host:port (required)")
 	idsFlag := flag.String("ids", "bookie-0,bookie-1,bookie-2", "comma-separated bookie ids matching --addrs order")
-	duration := flag.Duration("duration", 60*time.Second, "how long to run")
+	duration := flag.Duration("duration", 60*time.Second, "how long to run the active bench phase")
 	reportEvery := flag.Duration("report", 2*time.Second, "stats interval")
 	payloadSize := flag.Int("payload", 64, "append payload bytes")
 	e := flag.Uint("e", 3, "ensemble size")
@@ -39,8 +39,11 @@ func main() {
 	ledgerID := flag.Uint64("ledger", 0, "ledger id (0 = unix nanos)")
 	pipeline := flag.Bool("pipeline", false, "use PipelineWriter with concurrent in-flight adds")
 	inflight := flag.Int("inflight", 8, "max in-flight adds when --pipeline (must be >= 1)")
-	verifyRead := flag.Bool("verify-read", true, "async read-verify each confirmed entry (does not block writes)")
+	verifyRead := flag.Bool("verify-read", true, "async read-verify each confirmed entry (write bench only)")
 	verifyWorkers := flag.Int("verify-workers", 0, "verify-read worker goroutines (0 = max(4, --inflight))")
+	bench := flag.String("bench", "write", "write | read")
+	seed := flag.Int("seed", 2000, "entries to write before --bench=read")
+	readers := flag.Int("readers", 32, "concurrent readers for --bench=read")
 	flag.Parse()
 
 	addrs := splitCSV(*addrsFlag)
@@ -57,18 +60,24 @@ func main() {
 	if *pipeline && *inflight < 1 {
 		log.Fatal("--inflight must be >= 1")
 	}
+	if *bench != "write" && *bench != "read" {
+		log.Fatalf("--bench must be write or read, got %q", *bench)
+	}
+	if *bench == "read" {
+		if *seed < 1 {
+			log.Fatal("--seed must be >= 1 for --bench=read")
+		}
+		if *readers < 1 {
+			log.Fatal("--readers must be >= 1 for --bench=read")
+		}
+	}
 	quorum := ledgerclient.Quorum{E: uint32(*e), Qw: uint32(*qw), Qa: uint32(*qa)}
 	if err := quorum.Validate(); err != nil {
 		log.Fatal(err)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	rootCtx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	if *duration > 0 {
-		var cancelDur context.CancelFunc
-		ctx, cancelDur = context.WithTimeout(ctx, *duration)
-		defer cancelDur()
-	}
 
 	bookies := map[ledgerclient.BookieID]ledgerclient.Bookie{}
 	var closers []*ledgerclient.GRPCBookie
@@ -78,7 +87,7 @@ func main() {
 		}
 	}()
 	for i, addr := range addrs {
-		dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+		dialCtx, dialCancel := context.WithTimeout(rootCtx, 15*time.Second)
 		b, err := ledgerclient.DialBookie(dialCtx, addr)
 		dialCancel()
 		if err != nil {
@@ -99,15 +108,15 @@ func main() {
 	}
 
 	var writesOK, writesErr, readsOK, readsErr atomic.Uint64
-	var lacFn func() int64
+	lacFn := func() int64 { return -1 }
 	var closeFn func() (int64, error)
 
-	mode := "sync"
-	if *pipeline {
-		mode = "pipeline"
+	writeMode := "sync"
+	if *pipeline || *bench == "read" {
+		writeMode = "pipeline"
 	}
-	log.Printf("ledger=%d ensemble=%v quorum=E%d/Qw%d/Qa%d mode=%s inflight=%d verify_read=%v duration=%s",
-		id, ids, quorum.E, quorum.Qw, quorum.Qa, mode, *inflight, *verifyRead, *duration)
+	log.Printf("ledger=%d ensemble=%v quorum=E%d/Qw%d/Qa%d bench=%s write_mode=%s inflight=%d verify_read=%v seed=%d readers=%d duration=%s",
+		id, ids, quorum.E, quorum.Qw, quorum.Qa, *bench, writeMode, *inflight, *verifyRead, *seed, *readers, *duration)
 
 	stopReport := make(chan struct{})
 	go func() {
@@ -123,6 +132,57 @@ func main() {
 			}
 		}
 	}()
+
+	if *bench == "read" {
+		pipeInflight := *inflight
+		if pipeInflight < 1 {
+			pipeInflight = 32
+		}
+		w, err := ledgerclient.CreatePipeline(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
+		if err != nil {
+			log.Fatalf("create pipeline ledger %d: %v", id, err)
+		}
+		lacFn = w.LAC
+		closeFn = w.Close
+		log.Printf("seeding %d entries (pipeline inflight=%d)", *seed, pipeInflight)
+		seedPipeline(rootCtx, w, payload, pipeInflight, *seed, &writesOK, &writesErr)
+		if writesOK.Load() == 0 {
+			close(stopReport)
+			log.Fatal("seed wrote 0 entries")
+		}
+		meta, err := metas.Get(id)
+		if err != nil {
+			log.Fatalf("meta after seed: %v", err)
+		}
+		maxID := writesOK.Load() - 1
+		log.Printf("seed done writes_ok=%d; starting %d readers over entry 0..%d for %s",
+			writesOK.Load(), *readers, maxID, *duration)
+
+		benchCtx := rootCtx
+		if *duration > 0 {
+			var cancelDur context.CancelFunc
+			benchCtx, cancelDur = context.WithTimeout(rootCtx, *duration)
+			defer cancelDur()
+		}
+		started := time.Now()
+		runReadBench(benchCtx, bookies, meta, maxID, len(payload), *readers, &readsOK, &readsErr)
+		elapsed := time.Since(started).Seconds()
+		if elapsed <= 0 {
+			elapsed = 1
+		}
+		close(stopReport)
+		last, closeErr := closeFn()
+		log.Printf("done writes_ok=%d writes_err=%d reads_ok=%d reads_err=%d lac=%d close_last=%d close_err=%v read_qps=%.1f",
+			writesOK.Load(), writesErr.Load(), readsOK.Load(), readsErr.Load(), lacFn(), last, closeErr,
+			float64(readsOK.Load())/elapsed)
+		if readsOK.Load() == 0 {
+			os.Exit(3)
+		}
+		if closeErr != nil {
+			os.Exit(4)
+		}
+		return
+	}
 
 	workers := *verifyWorkers
 	if workers <= 0 {
@@ -143,6 +203,13 @@ func main() {
 		})
 	}
 
+	benchCtx := rootCtx
+	if *duration > 0 {
+		var cancelDur context.CancelFunc
+		benchCtx, cancelDur = context.WithTimeout(rootCtx, *duration)
+		defer cancelDur()
+	}
+
 	started := time.Now()
 	if *pipeline {
 		w, err := ledgerclient.CreatePipeline(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
@@ -151,7 +218,7 @@ func main() {
 		}
 		lacFn = w.LAC
 		closeFn = w.Close
-		runPipeline(ctx, w, payload, *inflight, verify, *retry, *duration, &writesOK, &writesErr)
+		runPipeline(benchCtx, w, payload, *inflight, verify, *retry, *duration, &writesOK, &writesErr)
 	} else {
 		w, err := ledgerclient.Create(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
 		if err != nil {
@@ -159,7 +226,7 @@ func main() {
 		}
 		lacFn = w.LAC
 		closeFn = w.Close
-		runSync(ctx, w, payload, verify, *retry, *duration, &writesOK, &writesErr)
+		runSync(benchCtx, w, payload, verify, *retry, *duration, &writesOK, &writesErr)
 	}
 	if verify != nil {
 		verify.Close()
@@ -346,6 +413,108 @@ drain:
 			break
 		}
 	}
+}
+
+func seedPipeline(
+	ctx context.Context,
+	w *ledgerclient.PipelineWriter,
+	payload []byte,
+	inflight int,
+	n int,
+	writesOK, writesErr *atomic.Uint64,
+) {
+	pending := make([]uint64, 0, inflight)
+	confirmOne := func() bool {
+		if len(pending) == 0 {
+			return true
+		}
+		entryID := pending[0]
+		_, err := w.Confirm(entryID)
+		pending = pending[1:]
+		if err != nil {
+			writesErr.Add(1)
+			if ledgerclient.KindOf(err) == ledgerclient.KindFenced {
+				log.Printf("fenced at seed confirm entry=%d: %v", entryID, err)
+				return false
+			}
+			return true
+		}
+		writesOK.Add(1)
+		return true
+	}
+	for int(writesOK.Load())+len(pending) < n && ctx.Err() == nil {
+		for len(pending) < inflight && int(writesOK.Load())+len(pending) < n && ctx.Err() == nil {
+			entryID, err := w.Submit(payload)
+			if err != nil {
+				writesErr.Add(1)
+				if ledgerclient.KindOf(err) == ledgerclient.KindFenced {
+					log.Printf("fenced at seed submit: %v", err)
+					goto drain
+				}
+				time.Sleep(50 * time.Millisecond)
+				break
+			}
+			pending = append(pending, entryID)
+		}
+		if len(pending) == 0 {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if !confirmOne() {
+			goto drain
+		}
+	}
+drain:
+	for len(pending) > 0 {
+		if !confirmOne() {
+			for _, id := range pending {
+				_ = w.Abandon(id)
+			}
+			break
+		}
+	}
+}
+
+func runReadBench(
+	ctx context.Context,
+	bookies map[ledgerclient.BookieID]ledgerclient.Bookie,
+	meta ledgerclient.LedgerMeta,
+	maxEntryID uint64,
+	payloadLen int,
+	readers int,
+	readsOK, readsErr *atomic.Uint64,
+) {
+	var wg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(reader int) {
+			defer wg.Done()
+			var next uint64
+			if maxEntryID > 0 {
+				next = uint64(reader) % (maxEntryID + 1)
+			}
+			for ctx.Err() == nil {
+				entryID := next
+				if maxEntryID > 0 {
+					next++
+					if next > maxEntryID {
+						next = 0
+					}
+				}
+				entry, err := ledgerclient.ReadEntry(bookies, meta, entryID)
+				if err != nil {
+					readsErr.Add(1)
+					continue
+				}
+				if len(entry.Payload) != payloadLen {
+					readsErr.Add(1)
+					continue
+				}
+				readsOK.Add(1)
+			}
+		}(r)
+	}
+	wg.Wait()
 }
 
 func splitCSV(s string) []string {
