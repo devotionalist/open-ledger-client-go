@@ -6,6 +6,9 @@
 // Modes:
 //   - sync (default): LedgerWriter — one Append waits for Qa before the next id.
 //   - pipeline: PipelineWriter — up to --inflight adds in flight to fill journal group commit.
+//
+// --verify-read runs on a background worker pool so Confirm/Append stay off the
+// read RTT critical path; the process waits for outstanding verifies before exit.
 package main
 
 import (
@@ -15,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -35,7 +39,8 @@ func main() {
 	ledgerID := flag.Uint64("ledger", 0, "ledger id (0 = unix nanos)")
 	pipeline := flag.Bool("pipeline", false, "use PipelineWriter with concurrent in-flight adds")
 	inflight := flag.Int("inflight", 8, "max in-flight adds when --pipeline (must be >= 1)")
-	verifyRead := flag.Bool("verify-read", true, "read-verify each confirmed entry from quorum")
+	verifyRead := flag.Bool("verify-read", true, "async read-verify each confirmed entry (does not block writes)")
+	verifyWorkers := flag.Int("verify-workers", 0, "verify-read worker goroutines (0 = max(4, --inflight))")
 	flag.Parse()
 
 	addrs := splitCSV(*addrsFlag)
@@ -119,6 +124,25 @@ func main() {
 		}
 	}()
 
+	workers := *verifyWorkers
+	if workers <= 0 {
+		workers = *inflight
+		if workers < 4 {
+			workers = 4
+		}
+	}
+
+	var verify *verifyPool
+	if *verifyRead {
+		verify = startVerifyPool(workers, len(payload), &readsOK, &readsErr, func(entryID uint64) (ledgerclient.Entry, error) {
+			meta, err := metas.Get(id)
+			if err != nil {
+				return ledgerclient.Entry{}, err
+			}
+			return ledgerclient.ReadEntry(bookies, meta, entryID)
+		})
+	}
+
 	started := time.Now()
 	if *pipeline {
 		w, err := ledgerclient.CreatePipeline(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
@@ -127,7 +151,7 @@ func main() {
 		}
 		lacFn = w.LAC
 		closeFn = w.Close
-		runPipeline(ctx, w, bookies, metas, id, payload, *inflight, *verifyRead, *retry, *duration, &writesOK, &writesErr, &readsOK, &readsErr)
+		runPipeline(ctx, w, payload, *inflight, verify, *retry, *duration, &writesOK, &writesErr)
 	} else {
 		w, err := ledgerclient.Create(metas, bookies, id, quorum, ids, []byte("traffic-secret"))
 		if err != nil {
@@ -135,7 +159,10 @@ func main() {
 		}
 		lacFn = w.LAC
 		closeFn = w.Close
-		runSync(ctx, w, payload, *verifyRead, *retry, *duration, &writesOK, &writesErr, &readsOK, &readsErr)
+		runSync(ctx, w, payload, verify, *retry, *duration, &writesOK, &writesErr)
+	}
+	if verify != nil {
+		verify.Close()
 	}
 	close(stopReport)
 
@@ -159,14 +186,70 @@ func main() {
 	}
 }
 
+// verifyPool read-checks confirmed entry ids off the write path.
+type verifyPool struct {
+	ch     chan uint64
+	wg     sync.WaitGroup
+	closed sync.Once
+}
+
+func startVerifyPool(
+	workers int,
+	payloadLen int,
+	readsOK, readsErr *atomic.Uint64,
+	readFn func(entryID uint64) (ledgerclient.Entry, error),
+) *verifyPool {
+	if workers < 1 {
+		workers = 1
+	}
+	p := &verifyPool{ch: make(chan uint64, workers*64)}
+	for i := 0; i < workers; i++ {
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			for entryID := range p.ch {
+				entry, err := readFn(entryID)
+				if err != nil {
+					readsErr.Add(1)
+					continue
+				}
+				if len(entry.Payload) != payloadLen {
+					readsErr.Add(1)
+					log.Printf("payload length mismatch entry=%d", entryID)
+					continue
+				}
+				readsOK.Add(1)
+			}
+		}()
+	}
+	return p
+}
+
+func (p *verifyPool) Submit(entryID uint64) {
+	if p == nil {
+		return
+	}
+	p.ch <- entryID
+}
+
+func (p *verifyPool) Close() {
+	if p == nil {
+		return
+	}
+	p.closed.Do(func() {
+		close(p.ch)
+		p.wg.Wait()
+	})
+}
+
 func runSync(
 	ctx context.Context,
 	w *ledgerclient.Writer,
 	payload []byte,
-	verifyRead bool,
+	verify *verifyPool,
 	retry time.Duration,
 	duration time.Duration,
-	writesOK, writesErr, readsOK, readsErr *atomic.Uint64,
+	writesOK, writesErr *atomic.Uint64,
 ) {
 	deadline := time.Now().Add(duration)
 	for ctx.Err() == nil {
@@ -184,36 +267,19 @@ func runSync(
 			continue
 		}
 		writesOK.Add(1)
-		if !verifyRead {
-			continue
-		}
-		entry, err := w.Read(entryID)
-		if err != nil {
-			readsErr.Add(1)
-			time.Sleep(retry)
-			continue
-		}
-		if len(entry.Payload) != len(payload) {
-			readsErr.Add(1)
-			log.Printf("payload length mismatch entry=%d", entryID)
-			continue
-		}
-		readsOK.Add(1)
+		verify.Submit(entryID)
 	}
 }
 
 func runPipeline(
 	ctx context.Context,
 	w *ledgerclient.PipelineWriter,
-	bookies map[ledgerclient.BookieID]ledgerclient.Bookie,
-	metas ledgerclient.LedgerMetaStore,
-	ledgerID uint64,
 	payload []byte,
 	inflight int,
-	verifyRead bool,
+	verify *verifyPool,
 	retry time.Duration,
 	duration time.Duration,
-	writesOK, writesErr, readsOK, readsErr *atomic.Uint64,
+	writesOK, writesErr *atomic.Uint64,
 ) {
 	deadline := time.Now().Add(duration)
 	pending := make([]uint64, 0, inflight)
@@ -236,26 +302,7 @@ func runPipeline(
 			return true
 		}
 		writesOK.Add(1)
-		if !verifyRead {
-			return true
-		}
-		meta, err := metas.Get(ledgerID)
-		if err != nil {
-			readsErr.Add(1)
-			return true
-		}
-		entry, err := ledgerclient.ReadEntry(bookies, meta, entryID)
-		if err != nil {
-			readsErr.Add(1)
-			time.Sleep(retry)
-			return true
-		}
-		if len(entry.Payload) != len(payload) {
-			readsErr.Add(1)
-			log.Printf("payload length mismatch entry=%d", entryID)
-			return true
-		}
-		readsOK.Add(1)
+		verify.Submit(entryID)
 		return true
 	}
 
