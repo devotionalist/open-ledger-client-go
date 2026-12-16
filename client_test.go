@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLACDoesNotSkipHoles(t *testing.T) {
@@ -138,10 +139,21 @@ func TestStriping(t *testing.T) {
 	if _, err := AppendEntry(cluster.bookies, meta, 1, 0, []byte("e1")); err != nil {
 		t.Fatal(err)
 	}
-	assertList(t, cluster.nodes[0], 0)
-	assertList(t, cluster.nodes[1], 0, 1)
-	assertList(t, cluster.nodes[3], 1)
-	assertList(t, cluster.nodes[4])
+	// Qa returns before Qw tails finish; wait for striping placement to settle.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got0, _ := cluster.nodes[0].ListEntries(1)
+		got1, _ := cluster.nodes[1].ListEntries(1)
+		got3, _ := cluster.nodes[3].ListEntries(1)
+		got4, _ := cluster.nodes[4].ListEntries(1)
+		if equalU64(got0, []uint64{0}) && equalU64(got1, []uint64{0, 1}) && equalU64(got3, []uint64{1}) && len(got4) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("striping Qw tails did not settle: b0=%v b1=%v b3=%v b4=%v", got0, got1, got3, got4)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	last, err := RecoverLedger(metas, cluster.bookies, 1)
 	if err != nil || last != 1 {
 		t.Fatalf("recover %d %v", last, err)
@@ -400,6 +412,91 @@ func newCluster(n int) cluster {
 		c.bookies[c.ids[i]] = c.nodes[i]
 	}
 	return c
+}
+
+func equalU64(a, b []uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Qw=3 Qa=2: AppendEntry must return once two fast bookies ack, without waiting
+// for a slow third replica (Qa early return).
+func TestAppendEntryReturnsAtQaBeforeSlowQwTail(t *testing.T) {
+	fast0 := NewMemoryBookie()
+	fast1 := NewMemoryBookie()
+	slowBookie := &delayedBookie{inner: NewMemoryBookie(), delayMs: 200}
+
+	ids := []string{"b0", "b1", "b2"}
+	bookies := map[BookieID]Bookie{
+		"b0": fast0,
+		"b1": fast1,
+		"b2": slowBookie,
+	}
+	metas := NewMemoryMetaStore()
+	meta, err := CreateOpenLedger(metas, bookies, 1, Quorum{E: 3, Qw: 3, Qa: 2}, ids, []byte("k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := AppendEntry(bookies, meta, 0, -1, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 80*time.Millisecond {
+		t.Fatalf("AppendEntry waited for slow Qw tail: %v", elapsed)
+	}
+	time.Sleep(250 * time.Millisecond) // drain slow tail
+}
+
+type delayedBookie struct {
+	inner   *MemoryBookie
+	delayMs int64
+}
+
+func (d *delayedBookie) CreateLedger(ledgerID uint64, masterKey []byte) error {
+	return d.inner.CreateLedger(ledgerID, masterKey)
+}
+func (d *delayedBookie) AddEntry(ledgerID, entryID uint64, lac int64, payload, masterKey []byte) error {
+	if d.delayMs > 0 {
+		time.Sleep(time.Duration(d.delayMs) * time.Millisecond)
+	}
+	return d.inner.AddEntry(ledgerID, entryID, lac, payload, masterKey)
+}
+func (d *delayedBookie) RecoveryAddEntry(ledgerID, entryID uint64, lac int64, payload, masterKey []byte) error {
+	return d.inner.RecoveryAddEntry(ledgerID, entryID, lac, payload, masterKey)
+}
+func (d *delayedBookie) ReadEntry(ledgerID, entryID uint64) (Entry, error) {
+	return d.inner.ReadEntry(ledgerID, entryID)
+}
+func (d *delayedBookie) ReadEntries(ledgerID, fromEntryID uint64, max int) ([]Entry, error) {
+	return d.inner.ReadEntries(ledgerID, fromEntryID, max)
+}
+func (d *delayedBookie) ListEntries(ledgerID uint64) ([]uint64, error) {
+	return d.inner.ListEntries(ledgerID)
+}
+func (d *delayedBookie) FenceLedger(ledgerID uint64, masterKey []byte) error {
+	return d.inner.FenceLedger(ledgerID, masterKey)
+}
+func (d *delayedBookie) SetExplicitLAC(ledgerID uint64, lac int64, masterKey []byte) error {
+	return d.inner.SetExplicitLAC(ledgerID, lac, masterKey)
+}
+func (d *delayedBookie) ReadLastConfirmed(ledgerID uint64) (int64, error) {
+	return d.inner.ReadLastConfirmed(ledgerID)
+}
+func (d *delayedBookie) LastEntryID(ledgerID uint64) (int64, error) {
+	return d.inner.LastEntryID(ledgerID)
+}
+func (d *delayedBookie) IsFenced(ledgerID uint64) (bool, error) {
+	return d.inner.IsFenced(ledgerID)
+}
+func (d *delayedBookie) DeleteLedger(ledgerID uint64) error {
+	return d.inner.DeleteLedger(ledgerID)
 }
 
 func assertList(t *testing.T, bookie *MemoryBookie, want ...uint64) {

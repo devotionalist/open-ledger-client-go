@@ -3,13 +3,80 @@ package ledgerclient
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"runtime"
+	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 const (
 	casAttempts      = 16
 	recoverReadBatch = 64
+	// envQwTail overrides max concurrent Qw fanouts still draining after Qa return.
+	envQwTail = "OPENLEDGER_QW_TAIL"
 )
+
+// qwTailGate caps in-flight write-set fanouts whose Qw tails may outlive Qa return.
+// Matches the Rust client: acquire before spawning AddEntry workers; release when
+// the last worker of that fanout finishes.
+type qwTailGate struct {
+	max      int
+	inflight int
+	mu       sync.Mutex
+	cv       *sync.Cond
+}
+
+func newQwTailGate(max int) *qwTailGate {
+	if max < 1 {
+		max = 1
+	}
+	g := &qwTailGate{max: max}
+	g.cv = sync.NewCond(&g.mu)
+	return g
+}
+
+func (g *qwTailGate) acquire() {
+	g.mu.Lock()
+	for g.inflight >= g.max {
+		g.cv.Wait()
+	}
+	g.inflight++
+	g.mu.Unlock()
+}
+
+func (g *qwTailGate) release() {
+	g.mu.Lock()
+	if g.inflight > 0 {
+		g.inflight--
+	}
+	g.cv.Signal()
+	g.mu.Unlock()
+}
+
+func defaultQwTailSlots() int {
+	n := runtime.NumCPU() * 4
+	if n < 128 {
+		n = 128
+	}
+	return n
+}
+
+var qwTailGateOnce sync.Once
+var qwTailGateInst *qwTailGate
+
+func getQwTailGate() *qwTailGate {
+	qwTailGateOnce.Do(func() {
+		max := defaultQwTailSlots()
+		if s := os.Getenv(envQwTail); s != "" {
+			if n, err := strconv.Atoi(s); err == nil && n > 0 {
+				max = n
+			}
+		}
+		qwTailGateInst = newQwTailGate(max)
+	})
+	return qwTailGateInst
+}
 
 // AdvanceLAC moves LastAddConfirmed only through a contiguous confirmed prefix.
 func AdvanceLAC(lac int64, completed map[uint64]struct{}) int64 {
@@ -105,7 +172,8 @@ const (
 
 // parallelRace contacts targets in parallel; decide runs after each reply.
 // On raceDone, stop deciding further replies, but still wait for stragglers to
-// finish (same join semantics as the Rust scoped race).
+// finish. Used by fence / recovery paths that want a quiescent set. Hot append
+// uses raceWriteAcks (Qa early return) instead.
 func parallelRace[T any, R any](
 	bookies map[BookieID]Bookie,
 	targets []BookieID,
@@ -144,38 +212,80 @@ func parallelRace[T any, R any](
 	return state
 }
 
+// raceWriteAcks concludes at Qa (or a hard error); Qw stragglers drain in the background.
+//
+// Steps:
+//  1. Acquire one qwTailGate slot (blocks when too many fanouts still have open Qw RPCs).
+//  2. Spawn one goroutine per write-set bookie; each runs op and sends the result.
+//  3. Collect replies until Qa acks or a hard error (Conflict / Unauthorized).
+//  4. On Qa success or hard error, return immediately — do not wait for slow Qw tails.
+//  5. The last finishing goroutine releases the gate slot.
+//
+// Soft errors and Fenced keep collecting; if every reply arrives without Qa, map to
+// Fenced / NotEnoughBookies. Recovery repair uses parallelRace (join) instead.
 func raceWriteAcks(bookies map[BookieID]Bookie, targets []BookieID, ledgerID uint64, qa int, op func(Bookie) error) (int, error) {
-	type acc struct {
-		acks      int
-		sawFence  bool
-		hardErr   error
+	type present struct {
+		id BookieID
+		b  Bookie
 	}
-	a := parallelRace(bookies, targets, op, func(_ BookieID, err error, a *acc) raceDecision {
-		if err == nil {
-			a.acks++
-			if a.acks >= qa {
-				return raceDone
+	var list []present
+	for _, id := range targets {
+		b, ok := bookies[id]
+		if !ok {
+			continue
+		}
+		list = append(list, present{id: id, b: b})
+	}
+	launched := len(list)
+	if launched == 0 {
+		return 0, errKind(KindNotEnoughBookies, ledgerID, 0, "")
+	}
+
+	gate := getQwTailGate()
+	gate.acquire()
+	var outstanding atomic.Int64
+	outstanding.Store(int64(launched))
+	releaseOnce := func() {
+		if outstanding.Add(-1) == 0 {
+			gate.release()
+		}
+	}
+
+	type item struct {
+		err error
+	}
+	ch := make(chan item, launched)
+	for _, p := range list {
+		go func(b Bookie) {
+			ch <- item{err: op(b)}
+			releaseOnce()
+		}(p.b)
+	}
+
+	acks := 0
+	sawFence := false
+	heard := 0
+	for heard < launched {
+		it := <-ch
+		heard++
+		if it.err == nil {
+			acks++
+			if acks >= qa {
+				return acks, nil
 			}
-			return raceContinue
+			continue
 		}
-		switch KindOf(err) {
+		switch KindOf(it.err) {
 		case KindFenced:
-			a.sawFence = true
-			return raceContinue
+			sawFence = true
 		case KindConflict, KindUnauthorized:
-			a.hardErr = err
-			return raceDone
-		default:
-			return raceContinue
+			return 0, it.err
 		}
-	}, acc{})
-	if a.hardErr != nil {
-		return 0, a.hardErr
 	}
-	if a.acks >= qa {
-		return a.acks, nil
+	if acks >= qa {
+		return acks, nil
 	}
-	if a.sawFence {
+	if sawFence {
 		return 0, errKind(KindFenced, ledgerID, 0, "")
 	}
 	return 0, errKind(KindNotEnoughBookies, ledgerID, 0, "")
@@ -199,9 +309,11 @@ func CreateLedgerOnEnsemble(bookies map[BookieID]Bookie, ensemble []BookieID, le
 	return nil
 }
 
-// AppendEntry writes one entry to its write quorum. The result is the number of journal acks.
+// AppendEntry writes one entry to its write quorum. The result is the number of journal acks (>= Qa).
 //
-// Contacts write-set bookies in parallel and concludes once Qa acks (or a hard error) are known.
+// Fans out AddEntry and returns as soon as Qa journal acks arrive (or a hard error).
+// Remaining Qw RPCs keep running; OPENLEDGER_QW_TAIL caps how many such fanouts can be
+// in flight so early return does not flood bookies.
 func AppendEntry(bookies map[BookieID]Bookie, meta LedgerMeta, entryID uint64, lac int64, payload []byte) (int, error) {
 	if meta.State != StateOpen {
 		return 0, invalid("append requires ledger metadata OPEN")
@@ -693,10 +805,44 @@ func repair(bookies map[BookieID]Bookie, meta LedgerMeta, entry Entry) error {
 	}
 	payload := append([]byte(nil), entry.Payload...)
 	key := append([]byte(nil), meta.MasterKey...)
-	_, err = raceWriteAcks(bookies, targets, meta.LedgerID, int(meta.Quorum.Qa), func(b Bookie) error {
+	qa := int(meta.Quorum.Qa)
+	type acc struct {
+		acks     int
+		sawFence bool
+		hardErr  error
+	}
+	// Join all recovery workers (correctness over Qa early return).
+	a := parallelRace(bookies, targets, func(b Bookie) error {
 		return b.RecoveryAddEntry(meta.LedgerID, entry.EntryID, entry.LAC, payload, key)
-	})
-	return err
+	}, func(_ BookieID, err error, a *acc) raceDecision {
+		if err == nil {
+			a.acks++
+			if a.acks >= qa {
+				return raceDone
+			}
+			return raceContinue
+		}
+		switch KindOf(err) {
+		case KindFenced:
+			a.sawFence = true
+			return raceContinue
+		case KindConflict, KindUnauthorized:
+			a.hardErr = err
+			return raceDone
+		default:
+			return raceContinue
+		}
+	}, acc{})
+	if a.hardErr != nil {
+		return a.hardErr
+	}
+	if a.acks >= qa {
+		return nil
+	}
+	if a.sawFence {
+		return errKind(KindFenced, meta.LedgerID, 0, "")
+	}
+	return errKind(KindNotEnoughBookies, meta.LedgerID, 0, "")
 }
 
 // Writer is a single writer. Each append waits for Qa before the next entry id is issued.
